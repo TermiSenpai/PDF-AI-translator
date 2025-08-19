@@ -1,5 +1,7 @@
 """
 translator_gui.py (JA/EN/ES) — preserva títulos y párrafos
+- Títulos: 1 pasada
+- Párrafos: línea a línea (separación por '\n'), reconstruyendo el párrafo
 """
 
 import os, io, re, threading
@@ -155,22 +157,20 @@ class TranslatorGUI:
     # ---------- Chunking por tokens ----------
     @staticmethod
     def _split_sentences(text: str) -> List[str]:
-        # conserva delimitadores (.?!。！？) y saltos dobles como separadores de párrafo
         pattern = r'(?<=[\.!?。！？])\s+'
         parts = re.split(pattern, text.replace("\r","").strip())
         return [p.strip() for p in parts if p.strip()]
 
     @staticmethod
     def _chunk_by_tokens(tokenizer, text: str, max_tokens: int = 480, stride: int = 64) -> List[str]:
-        # si cabe entero, no trocear
         ids = tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
         n = len(ids)
         if n <= max_tokens:
             return [text]
-        # intenta agrupar por oraciones respetando max_tokens
         sents = TranslatorGUI._split_sentences(text)
         chunks, buf = [], ""
-        def fits(buf_text): return len(tokenizer(buf_text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]) <= max_tokens
+        def fits(buf_text): 
+            return len(tokenizer(buf_text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]) <= max_tokens
         for s in sents:
             cand = (buf + " " + s).strip() if buf else s
             if fits(cand):
@@ -178,7 +178,6 @@ class TranslatorGUI:
             else:
                 if buf: chunks.append(buf); buf = s
                 else:
-                    # oración muy larga: corta duro por tokens con solape
                     start = 0
                     while start < n:
                         end = min(start + max_tokens, n)
@@ -189,7 +188,10 @@ class TranslatorGUI:
         if buf: chunks.append(buf)
         return chunks
 
-    def _translate_text(self, text: str, tokenizer, model, device, bos_id: int) -> str:
+    # ---------- Traducción: línea y párrafo ----------
+    def _translate_line(self, text: str, tokenizer, model, device, bos_id: int) -> str:
+        if not text.strip():
+            return text  # conserva líneas vacías / espacios
         parts = self._chunk_by_tokens(tokenizer, text, max_tokens=480, stride=64)
         out: List[str] = []
         for chunk in parts:
@@ -205,6 +207,13 @@ class TranslatorGUI:
             out.append(tokenizer.decode(tokens[0], skip_special_tokens=True))
         return " ".join(out).strip()
 
+    def _translate_paragraph_linewise(self, paragraph: str, tokenizer, model, device, bos_id: int) -> str:
+        lines = paragraph.split("\n")  # mantenemos las líneas originales
+        translated_lines: List[str] = []
+        for ln in lines:
+            translated_lines.append(self._translate_line(ln, tokenizer, model, device, bos_id))
+        return "\n".join(translated_lines)
+
     # ---------- Extracción PDF con títulos ----------
     def _extract_pdf(self, file_path: str) -> List[DocumentElement]:
         if fitz is None:
@@ -214,16 +223,14 @@ class TranslatorGUI:
         for page in doc:
             elements.append(DocumentElement("pagebreak","",{}))
             data = page.get_text("dict")
-            # recoge tamaños para umbral
             sizes = []
             for b in data.get("blocks", []):
                 for l in b.get("lines", []):
                     for s in l.get("spans", []):
                         sizes.append(s.get("size", 0))
             median = sorted(sizes)[len(sizes)//2] if sizes else 12
-            heading_threshold = median + 1.5  # simple, pero eficaz
+            heading_threshold = median + 1.5
             for b in data.get("blocks", []):
-                # concatena spans por línea y luego por bloque
                 block_lines = []
                 block_max_size = 0
                 for l in b.get("lines", []):
@@ -238,7 +245,6 @@ class TranslatorGUI:
                     elements.append(DocumentElement("heading", text, {"level":1}))
                 else:
                     elements.append(DocumentElement("paragraph", text, {}))
-            # imágenes
             for img in page.get_images(full=True):
                 xref = img[0]
                 try:
@@ -376,8 +382,12 @@ class TranslatorGUI:
             out: List[DocumentElement] = []
             done = 0
             for el in elements:
-                if el.type in {"heading","paragraph"}:
-                    txt = self._translate_text(str(el.content), tokenizer, model, device, bos_id)
+                if el.type == "heading":
+                    txt = self._translate_line(str(el.content), tokenizer, model, device, bos_id)
+                    out.append(DocumentElement(el.type, txt, el.meta))
+                    done += 1; self._set_progress(done)
+                elif el.type == "paragraph":
+                    txt = self._translate_paragraph_linewise(str(el.content), tokenizer, model, device, bos_id)
                     out.append(DocumentElement(el.type, txt, el.meta))
                     done += 1; self._set_progress(done)
                 else:
